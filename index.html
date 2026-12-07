@@ -8,6 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script>
 (function (root, factory) {
   const api = factory();
@@ -318,6 +319,8 @@ tr.lossrow td{background:var(--err-bg)}
         </select>
         <input type="month" id="fMonth" title="請求月">
         <button class="btn" id="csvBtn">CSV出力</button>
+        <button class="btn" id="pdfZipBtn">PDF一括ダウンロード</button>
+        <span class="sub" id="pdfZipProgress" role="status" aria-live="polite"></span>
         <span class="count" id="count"></span>
       </div>
       <div class="tablewrap">
@@ -2125,6 +2128,44 @@ $("#prCsv").onclick = () => {
   a.click();
 };
 $("#modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
+
+// ---------- INVOICE原本PDF一括ダウンロード ----------
+$("#pdfZipBtn").onclick = async () => {
+  const btn = $("#pdfZipBtn"), progress = $("#pdfZipProgress");
+  const rows = filtered().slice(), targets = rows.filter(r => r.pdf_path);
+  if (!targets.length) { alert("対象のPDFがありません。"); return; }
+  if (!window.JSZip) { alert("ZIP機能を読み込めませんでした。ページを再読み込みしてください。"); return; }
+  if (!confirm(`現在の絞り込み結果 ${rows.length}件のうち、PDF付き ${targets.length}件をZIPでダウンロードします。よろしいですか？`)) return;
+  btn.disabled = true;
+  const zip = new JSZip(), used = new Set(), failed = [];
+  const safe = v => String(v || "").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").replace(/[. ]+$/g, "").slice(0, 65);
+  let done = 0;
+  try {
+    for (const r of targets) {
+      progress.textContent = `PDF取得中 ${done}/${targets.length}`;
+      try {
+        const { data, error } = await sb.storage.from("invoice-pdfs").download(r.pdf_path);
+        if (error || !data || !data.size) throw new Error(error?.message || "PDFが空です");
+        const base = [safe(r.invoice_date), safe(r.supplier), safe(r.invoice_no)].filter(Boolean).join("_") || "INVOICE";
+        let name = base + ".pdf", n = 2;
+        while (used.has(name.toLowerCase())) name = `${base}_${n++}.pdf`;
+        used.add(name.toLowerCase());
+        zip.file(name, data);
+      } catch (e) { failed.push(`${r.supplier || ""} / ${r.invoice_no || ""}: ${e.message || e}`); }
+      done++;
+    }
+    if (failed.length === targets.length) throw new Error("すべてのPDFの取得に失敗しました。アクセス権限や通信状況をご確認ください。");
+    if (failed.length) zip.file("取得失敗一覧.txt", "\uFEFF" + failed.join("\r\n"));
+    progress.textContent = "ZIP作成中…";
+    const blob = await zip.generateAsync({type:"blob", compression:"STORE"}, m => { progress.textContent = `ZIP作成中 ${Math.round(m.percent)}%`; });
+    const url = URL.createObjectURL(blob), a = document.createElement("a");
+    a.href = url; a.download = `INVOICE_PDF_${new Date().toISOString().slice(0,10)}.zip`;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+    progress.textContent = `ZIP作成完了：${targets.length - failed.length}件${failed.length ? ` / 失敗 ${failed.length}件` : ""}${rows.length > targets.length ? ` / PDFなし ${rows.length - targets.length}件` : ""}`;
+    if (failed.length) alert(`${failed.length}件のPDFを取得できませんでした。ZIP内の取得失敗一覧.txtをご確認ください。`);
+  } catch (e) { progress.textContent = "ダウンロード失敗"; alert(e.message || String(e)); }
+  finally { btn.disabled = false; }
+};
 
 // ---------- CSV出力（明細1行＝1行） ----------
 $("#csvBtn").onclick = () => {
